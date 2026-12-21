@@ -1,0 +1,171 @@
+# Facet 重签名：GitHub 云端 Mac 上用分发证书 + Ad Hoc 描述文件重签上游 IPA。
+# 触发：只手动 Run workflow（workflow_dispatch）。
+# 签名：Apple Distribution 证书（IOS_DIST_P12，分发证书 7292RVWXNM，与 Erosion /
+#   GlassForSlabs / HentaiPark 同一张）+ 两个 Ad Hoc 描述文件：
+#   主 App（IOS_PROV_PROFILE_FACET，App ID com.qiuyuebai.facet，描述文件
+#   「Facet Ad Hoc」）与小组件扩展（IOS_PROV_PROFILE_FACET_WIDGETS，App ID
+#   com.qiuyuebai.facet.Widgets，描述文件「Facet Widgets Ad Hoc」）。
+# 做法：解压仓库根目录 Facet.ipa（上游 v0.2.6 未签名包，原包名 com.huami.facet /
+#   com.huami.facet.Widgets），把主 App 与扩展的 CFBundleIdentifier 改成自己的
+#   包名，先用扩展描述文件的完整 Entitlements 签 FacetWidgets.appex 并嵌入其
+#   描述文件，再用主描述文件的完整 Entitlements 签 App 本体（无 App Group，
+#   作者说明无需），打包成 ota/Facet-signed.ipa，生成 ota/manifest.plist
+#   （IPA URL 指向自托管 Funnel），最后把 ota/ 提交回 main。
+name: Resign IPA (Ad Hoc)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4.4.0
+
+      - name: Select Xcode
+        run: |
+          ls -d /Applications/Xcode*.app
+          XCODE=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -1)
+          if [ -z "$XCODE" ]; then XCODE=/Applications/Xcode.app; fi
+          echo "Using $XCODE"
+          sudo xcode-select -s "$XCODE/Contents/Developer"
+          xcodebuild -version
+
+      - name: Install signing certificate
+        env:
+          P12_B64: ${{ secrets.IOS_DIST_P12 }}
+          P12_PASS: ${{ secrets.IOS_DIST_P12_PASSWORD }}
+        run: |
+          echo "$P12_B64" | base64 -d > /tmp/dist.p12
+          security create-keychain -p "" build.keychain
+          security set-keychain-settings -lut 3600 build.keychain
+          security unlock-keychain -p "" build.keychain
+          security import /tmp/dist.p12 -k build.keychain -P "$P12_PASS" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "" build.keychain
+          security list-keychains -d user -s build.keychain
+          security find-identity -v -p codesigning build.keychain
+
+      - name: Install provisioning profiles
+        env:
+          PROV_B64: ${{ secrets.IOS_PROV_PROFILE_FACET }}
+          PROV_WIDGETS_B64: ${{ secrets.IOS_PROV_PROFILE_FACET_WIDGETS }}
+        run: |
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          echo "$PROV_B64" | base64 -d > "$HOME/Library/MobileDevice/Provisioning Profiles/facet_adhoc.mobileprovision"
+          echo "$PROV_WIDGETS_B64" | base64 -d > "$HOME/Library/MobileDevice/Provisioning Profiles/facet_widgets_adhoc.mobileprovision"
+          ls -la "$HOME/Library/MobileDevice/Provisioning Profiles/"
+
+      - name: Unpack IPA and retarget bundle IDs
+        run: |
+          rm -rf build && mkdir -p build
+          ditto -x -k Facet.ipa build/unpacked
+          APP=$(ls -d build/unpacked/Payload/*.app)
+          echo "APP=$APP" >> "$GITHUB_ENV"
+          echo "Found app: $APP"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.qiuyuebai.facet" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist"
+          APPEX="$APP/PlugIns/FacetWidgets.appex"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.qiuyuebai.facet.Widgets" "$APPEX/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APPEX/Info.plist"
+          ls -la "$APP" "$APPEX"
+
+      - name: Sign extension, app and package IPA (Ad Hoc)
+        run: |
+          APP="$APP"
+          APPEX="$APP/PlugIns/FacetWidgets.appex"
+          PROFILES="$HOME/Library/MobileDevice/Provisioning Profiles"
+          extract_entitlements() {
+            python3 - "$1" "$2" <<'PYEOF'
+          import plistlib, sys
+          data = open(sys.argv[1], "rb").read()
+          start = data.find(b'<?xml')
+          end = data.rfind(b'</plist>') + len(b'</plist>')
+          pl = plistlib.loads(data[start:end])
+          with open(sys.argv[2], "wb") as f:
+              plistlib.dump(pl["Entitlements"], f)
+          print("Entitlements from", sys.argv[1], ":", pl["Entitlements"])
+          PYEOF
+          }
+          extract_entitlements "$PROFILES/facet_widgets_adhoc.mobileprovision" /tmp/widgets.entitlements
+          extract_entitlements "$PROFILES/facet_adhoc.mobileprovision" /tmp/full.entitlements
+          # 先签小组件扩展
+          rm -rf "$APPEX/_CodeSignature" "$APPEX/embedded.mobileprovision"
+          cp "$PROFILES/facet_widgets_adhoc.mobileprovision" "$APPEX/embedded.mobileprovision"
+          codesign --force --sign "Apple Distribution" --entitlements /tmp/widgets.entitlements --generate-entitlement-der --timestamp=none "$APPEX"
+          codesign -d --entitlements :- "$APPEX"
+          # 再签 App 本体（无内嵌 framework；若以后有，先逐个签）
+          if [ -d "$APP/Frameworks" ]; then
+            find "$APP/Frameworks" \( -name "*.framework" -o -name "*.dylib" \) -print0 |
+              sort -z -r |
+              while IFS= read -r -d '' item; do
+                echo "Signing $item"
+                codesign --force --sign "Apple Distribution" --timestamp=none "$item"
+              done
+          fi
+          rm -rf "$APP/_CodeSignature" "$APP/embedded.mobileprovision"
+          cp "$PROFILES/facet_adhoc.mobileprovision" "$APP/embedded.mobileprovision"
+          codesign --force --sign "Apple Distribution" --entitlements /tmp/full.entitlements --generate-entitlement-der --timestamp=none "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign -d --entitlements :- "$APP"
+          mkdir -p ota
+          rm -rf build/Payload && mkdir build/Payload
+          cp -r "$APP" build/Payload/
+          cd build && zip -9r ../ota/Facet-signed.ipa Payload
+          cd ..
+          ls -la ota/
+
+      - name: Generate OTA manifest
+        run: |
+          cat > ota/manifest.plist <<'PLISTEOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>items</key>
+            <array>
+              <dict>
+                <key>assets</key>
+                <array>
+                  <dict>
+                    <key>kind</key>
+                    <string>software-package</string>
+                    <key>url</key>
+                    <string>https://oesp.tail15a791.ts.net/facet/Facet.ipa</string>
+                  </dict>
+                </array>
+                <key>metadata</key>
+                <dict>
+                  <key>bundle-identifier</key>
+                  <string>com.qiuyuebai.facet</string>
+                  <key>bundle-version</key>
+                  <string>0.2.6</string>
+                  <key>kind</key>
+                  <string>software</string>
+                  <key>title</key>
+                  <string>Facet</string>
+                </dict>
+              </dict>
+            </array>
+          </dict>
+          </plist>
+          PLISTEOF
+          cat ota/manifest.plist
+
+      - name: Upload signed IPA artifact (fallback if the commit-back step fails)
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: facet-signed
+          path: ota/Facet-signed.ipa
+          retention-days: 30
+
+      - name: Commit OTA files to main
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add ota/Facet-signed.ipa ota/manifest.plist
+          git commit -m "更新 OTA 安装包：Facet 0.2.6 (1)（重签名）" || echo "nothing to commit"
+          git push origin HEAD:main
